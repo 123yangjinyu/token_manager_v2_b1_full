@@ -7,6 +7,7 @@ import hashlib
 import hmac
 import io
 import json
+import math
 import os
 import re
 import secrets
@@ -36,7 +37,13 @@ def get_cipher():
         key = Fernet.generate_key()
         with open(KEY_FILE, "wb") as f:
             f.write(key)
-    return Fernet(key)
+    try:
+        return Fernet(key)
+    except (TypeError, ValueError):
+        key = Fernet.generate_key()
+        with open(KEY_FILE, "wb") as f:
+            f.write(key)
+        return Fernet(key)
 
 
 cipher = get_cipher()
@@ -150,7 +157,9 @@ def init_db():
          cost REAL DEFAULT 0,
          status TEXT,
          prompt TEXT,
-         response TEXT)''')
+         response TEXT,
+         equivalent_prompt_tokens INTEGER,
+         equivalent_completion_tokens INTEGER)''')
     c.execute('''CREATE TABLE IF NOT EXISTS platform_bill_cache
         (id INTEGER PRIMARY KEY AUTOINCREMENT,
          platform TEXT,
@@ -165,6 +174,7 @@ def init_db():
          model TEXT,
          price_input REAL,
          price_output REAL,
+         token_multiplier REAL DEFAULT 1.0,
          update_at TEXT)''')
     # 手机号验证码注册登录
     c.execute('''CREATE TABLE IF NOT EXISTS sms_code
@@ -184,6 +194,8 @@ def init_db():
          template_code TEXT,
          sdk_app_id TEXT,
          region TEXT)''')
+    c.execute('''CREATE TABLE IF NOT EXISTS app_settings
+        (setting_key TEXT PRIMARY KEY, setting_value TEXT NOT NULL)''')
     # users 补手机号字段（老库只加列，不动现有数据）
     cols = [r[1] for r in c.execute("PRAGMA table_info(users)").fetchall()]
     if "phone" not in cols:
@@ -199,6 +211,16 @@ def init_db():
         c.execute("ALTER TABLE users ADD COLUMN qq TEXT")
     if "wx_openid" not in cols:
         c.execute("ALTER TABLE users ADD COLUMN wx_openid TEXT")
+    if "role" not in cols:
+        c.execute("ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'member'")
+    record_cols = {r[1] for r in c.execute("PRAGMA table_info(token_records)").fetchall()}
+    if "equivalent_prompt_tokens" not in record_cols:
+        c.execute("ALTER TABLE token_records ADD COLUMN equivalent_prompt_tokens INTEGER")
+    if "equivalent_completion_tokens" not in record_cols:
+        c.execute("ALTER TABLE token_records ADD COLUMN equivalent_completion_tokens INTEGER")
+    price_cols = {r[1] for r in c.execute("PRAGMA table_info(price_table)").fetchall()}
+    if "token_multiplier" not in price_cols:
+        c.execute("ALTER TABLE price_table ADD COLUMN token_multiplier REAL DEFAULT 1.0")
     c.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_phone ON users(phone)")
     conn.commit()
     conn.close()
@@ -212,8 +234,9 @@ def init_price_table():
                   (row["platform"], row["model"]))
         if c.fetchone() is None:
             now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-            c.execute('''INSERT INTO price_table (platform, model, price_input, price_output, update_at)
-                         VALUES (?,?,?,?,?)''',
+            c.execute('''INSERT INTO price_table
+                         (platform, model, price_input, price_output, token_multiplier, update_at)
+                         VALUES (?,?,?,?,1.0,?)''',
                       (row["platform"], row["model"], row["price_input"], row["price_output"], now))
     conn.commit()
     conn.close()
@@ -256,6 +279,10 @@ def db_conn():
 
 def add_user(username, total_quota, remark, phone="", wechat_id="", qq=""):
     """新增用户。手机号/微信号/QQ 号都可选，但手机号一旦填写就成了验证码登录的凭据，必须唯一。"""
+    require_enterprise_admin()
+    total_quota = int(total_quota or 0)
+    if total_quota < 0:
+        raise ValueError("用户总配额不能为负数")
     conn = db_conn()
     c = conn.cursor()
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -272,7 +299,144 @@ def add_user(username, total_quota, remark, phone="", wechat_id="", qq=""):
     conn.close()
 
 
+def update_user_quota(user_id, total_quota):
+    require_enterprise_admin()
+    total_quota = int(total_quota or 0)
+    if total_quota < 0:
+        raise ValueError("用户总配额不能为负数")
+    conn = db_conn()
+    conn.execute("UPDATE users SET total_quota=? WHERE id=?", (total_quota, int(user_id)))
+    conn.commit()
+    conn.close()
+
+
+def get_app_setting(key, default=""):
+    conn = db_conn()
+    row = conn.execute("SELECT setting_value FROM app_settings WHERE setting_key=?", (key,)).fetchone()
+    conn.close()
+    return row[0] if row else default
+
+
+def set_app_setting(key, value):
+    require_enterprise_admin()
+    conn = db_conn()
+    conn.execute("""INSERT INTO app_settings (setting_key, setting_value) VALUES (?,?)
+                    ON CONFLICT(setting_key) DO UPDATE SET setting_value=excluded.setting_value""",
+                 (key, str(value)))
+    conn.commit()
+    conn.close()
+
+
+def get_app_mode():
+    mode = get_app_setting("app_mode", "personal")
+    return mode if mode in ("personal", "enterprise") else "personal"
+
+
+def is_enterprise_admin(user_id):
+    if user_id is None:
+        return False
+    user = get_user_by_id(user_id)
+    return user is not None and str(user.get("role") or "member") == "admin"
+
+
+def require_user_access(user_id):
+    if get_app_mode() != "enterprise":
+        return
+    actor_id = st.session_state.get("login_user_id")
+    if not is_enterprise_admin(actor_id) and int(actor_id or 0) != int(user_id):
+        raise PermissionError("企业成员只能访问自己的账号数据")
+
+
+def require_enterprise_admin():
+    if get_app_mode() == "enterprise" and not is_enterprise_admin(
+            st.session_state.get("login_user_id")):
+        raise PermissionError("只有企业管理员可以执行此操作")
+
+
+def require_agent_access(agent_id):
+    conn = db_conn()
+    row = conn.execute("SELECT user_id FROM agents WHERE id=?", (int(agent_id),)).fetchone()
+    conn.close()
+    if row is None:
+        raise ValueError("Agent 不存在")
+    require_user_access(row[0])
+
+
+def set_user_role(user_id, role):
+    if role not in ("admin", "member"):
+        raise ValueError("用户角色无效")
+    if get_app_mode() == "enterprise":
+        actor_id = st.session_state.get("login_user_id")
+        if not is_enterprise_admin(actor_id):
+            raise PermissionError("只有企业管理员可以修改用户角色")
+    target_user = get_user_by_id(user_id)
+    if target_user is None:
+        raise ValueError("用户不存在")
+    if role == "admin" and (
+            target_user is None or not normalize_phone(target_user.get("phone"))):
+        raise ValueError("企业管理员必须绑定有效手机号")
+    conn = db_conn()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        current = conn.execute("SELECT role FROM users WHERE id=?", (int(user_id),)).fetchone()
+        if current and current[0] == "admin" and role != "admin":
+            admins = conn.execute("SELECT COUNT(*) FROM users WHERE role='admin'").fetchone()[0]
+            if admins <= 1:
+                raise ValueError("至少需要保留一名企业管理员")
+        conn.execute("UPDATE users SET role=? WHERE id=?", (role, int(user_id)))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def bootstrap_enterprise(admin_user_id, setup_key):
+    expected = os.environ.get("TOKEN_MANAGER_SETUP_KEY", "")
+    if not expected:
+        raise ValueError("请先在启动环境中配置 TOKEN_MANAGER_SETUP_KEY")
+    if not hmac.compare_digest(str(setup_key).encode("utf-8"), expected.encode("utf-8")):
+        raise PermissionError("初始化口令不正确")
+    conn = db_conn()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        initialized = conn.execute(
+            "SELECT setting_value FROM app_settings WHERE setting_key='enterprise_setup_complete'"
+        ).fetchone()
+        if initialized and initialized[0] == "1":
+            raise ValueError("企业版已完成初始化，请由现有管理员切换版本或管理角色")
+        user = conn.execute("SELECT phone FROM users WHERE id=?", (int(admin_user_id),)).fetchone()
+        if user is None or not normalize_phone(user[0]):
+            raise ValueError("企业管理员必须是已有且绑定有效手机号的账号")
+        conn.execute("UPDATE users SET role='member'")
+        conn.execute("UPDATE users SET role='admin' WHERE id=?", (int(admin_user_id),))
+        conn.execute("""INSERT INTO app_settings (setting_key, setting_value)
+                        VALUES ('enterprise_setup_complete', '1')
+                        ON CONFLICT(setting_key) DO UPDATE SET setting_value='1'""")
+        conn.execute("""INSERT INTO app_settings (setting_key, setting_value)
+                        VALUES ('app_mode', 'enterprise')
+                        ON CONFLICT(setting_key) DO UPDATE SET setting_value='enterprise'""")
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def switch_app_mode(mode, actor_id):
+    if mode not in ("personal", "enterprise"):
+        raise ValueError("版本设置无效")
+    if get_app_setting("enterprise_setup_complete", "0") != "1":
+        raise ValueError("请先使用初始化口令完成企业版初始化")
+    if not is_enterprise_admin(actor_id):
+        raise PermissionError("只有企业管理员可以切换版本")
+    set_app_setting("app_mode", mode)
+
+
 def bind_social_account(user_id, wechat_id, qq):
+    require_user_access(user_id)
     conn = db_conn()
     conn.execute("UPDATE users SET wechat_id=?, qq=? WHERE id=?",
                  ((wechat_id or "").strip() or None, (qq or "").strip() or None, int(user_id)))
@@ -280,8 +444,16 @@ def bind_social_account(user_id, wechat_id, qq):
     conn.close()
 
 
-def get_users():
-    return pd.read_sql("SELECT * FROM users", db_conn())
+def get_users(user_id=None):
+    if get_app_mode() == "enterprise" and not is_enterprise_admin(
+            st.session_state.get("login_user_id")):
+        actor_id = int(st.session_state.get("login_user_id") or 0)
+        if user_id is not None and int(user_id) != actor_id:
+            raise PermissionError("企业成员只能查看自己的账号")
+        user_id = actor_id
+    if user_id is None:
+        return pd.read_sql("SELECT * FROM users", db_conn())
+    return pd.read_sql("SELECT * FROM users WHERE id=?", db_conn(), params=(int(user_id),))
 
 
 def get_user_by_id(user_id):
@@ -326,6 +498,7 @@ def get_sms_config() -> dict:
 
 
 def save_sms_config(cfg):
+    require_enterprise_admin()
     conn = db_conn()
     c = conn.cursor()
     c.execute("""INSERT INTO sms_config (id, provider, access_key, access_secret, sign_name,
@@ -434,7 +607,7 @@ def issue_sms_code(phone):
     if last and last[0]:
         try:
             gap = (datetime.now() - datetime.strptime(last[0], "%Y-%m-%d %H:%M:%S")).total_seconds()
-            if gap < CODE_RESEND_SEC:
+            if 0 <= gap < CODE_RESEND_SEC:
                 conn.close()
                 return "", f"发送太频繁，请 {int(CODE_RESEND_SEC - gap)} 秒后再试"
         except Exception:
@@ -485,14 +658,22 @@ def check_sms_code(phone, code):
         conn.commit()
         conn.close()
         return False, "试错次数过多，请重新获取验证码"
-    if expire_at and datetime.now() > datetime.strptime(expire_at, "%Y-%m-%d %H:%M:%S"):
-        conn.close()
-        return False, "验证码已过期，请重新获取"
+    if expire_at:
+        try:
+            expired = datetime.now() > datetime.strptime(expire_at, "%Y-%m-%d %H:%M:%S")
+        except (TypeError, ValueError):
+            expired = True
+        if expired:
+            conn.close()
+            return False, "验证码已过期，请重新获取"
     if str(code).strip() != str(real_code):
-        c.execute("UPDATE sms_code SET tries = tries + 1 WHERE id=?", (sid,))
+        new_tries = int(tries or 0) + 1
+        c.execute("UPDATE sms_code SET tries=?, used=? WHERE id=?",
+                  (new_tries, 1 if new_tries >= 5 else 0, sid))
         conn.commit()
         conn.close()
-        return False, "验证码不正确"
+        return (False, "试错次数过多，请重新获取验证码"
+                if new_tries >= 5 else "验证码不正确")
     c.execute("UPDATE sms_code SET used=1 WHERE id=?", (sid,))
     conn.commit()
     conn.close()
@@ -516,6 +697,9 @@ def login_user_by_id(user_id):
 
 def register_user_by_phone(phone, total_quota=0, remark="手机号验证码注册"):
     """手机号首次登录即注册，返回 (新用户id, 用户名)。"""
+    total_quota = int(total_quota or 0)
+    if total_quota < 0:
+        raise ValueError("用户总配额不能为负数")
     conn = db_conn()
     c = conn.cursor()
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -534,6 +718,11 @@ def register_user_by_phone(phone, total_quota=0, remark="手机号验证码注�
 
 
 def add_agent(user_id, agent_name, platform, api_key, model, agent_quota, endpoint):
+    require_user_access(user_id)
+    platform = normalize_platform(platform)
+    agent_quota = int(agent_quota or 0)
+    if agent_quota < 0:
+        raise ValueError("Agent 独立限额不能为负数")
     conn = db_conn()
     c = conn.cursor()
     enc_key = encrypt(api_key)
@@ -546,6 +735,12 @@ def add_agent(user_id, agent_name, platform, api_key, model, agent_quota, endpoi
 
 
 def get_agents(user_id=None):
+    if get_app_mode() == "enterprise" and not is_enterprise_admin(
+            st.session_state.get("login_user_id")):
+        actor_id = int(st.session_state.get("login_user_id") or 0)
+        if user_id is not None and int(user_id) != actor_id:
+            raise PermissionError("企业成员只能查看自己的 Agent")
+        user_id = actor_id
     sql = "SELECT * FROM agents"
     params = ()
     if user_id is not None:
@@ -555,6 +750,7 @@ def get_agents(user_id=None):
 
 
 def set_agent_enabled(agent_id, enabled):
+    require_agent_access(agent_id)
     conn = db_conn()
     c = conn.cursor()
     c.execute("UPDATE agents SET enabled = ? WHERE id = ?", (1 if enabled else 0, int(agent_id)))
@@ -563,6 +759,7 @@ def set_agent_enabled(agent_id, enabled):
 
 
 def delete_agent(agent_id):
+    require_agent_access(agent_id)
     conn = db_conn()
     c = conn.cursor()
     c.execute("DELETE FROM agents WHERE id = ?", (int(agent_id),))
@@ -570,11 +767,15 @@ def delete_agent(agent_id):
     conn.close()
 
 
-def find_duplicate_agent_ids():
+def find_duplicate_agent_ids(user_id=None):
     """找同平台 + 同名 + 同模型的重复 Agent，每组只保留 id 最小的那条，返回该删除的 id 列表。"""
     conn = db_conn()
     c = conn.cursor()
-    rows = c.execute("SELECT id, agent_name, platform, model FROM agents ORDER BY id").fetchall()
+    if user_id is None:
+        rows = c.execute("SELECT id, agent_name, platform, model FROM agents ORDER BY id").fetchall()
+    else:
+        rows = c.execute("SELECT id, agent_name, platform, model FROM agents WHERE user_id=? ORDER BY id",
+                         (int(user_id),)).fetchall()
     conn.close()
     keep, drop = {}, []
     for aid, nm, plat, model in rows:
@@ -586,11 +787,14 @@ def find_duplicate_agent_ids():
     return drop
 
 
-def find_non_chat_agent_ids():
+def find_non_chat_agent_ids(user_id=None):
     """找出模型属于图像/视频/3D/嵌入类的 Agent（这类塞进对话接口必报错）。"""
     conn = db_conn()
     c = conn.cursor()
-    rows = c.execute("SELECT id, model FROM agents").fetchall()
+    if user_id is None:
+        rows = c.execute("SELECT id, model FROM agents").fetchall()
+    else:
+        rows = c.execute("SELECT id, model FROM agents WHERE user_id=?", (int(user_id),)).fetchall()
     conn.close()
     return [int(aid) for aid, model in rows if not can_chat(str(model or ""))]
 
@@ -599,6 +803,8 @@ def delete_agents_by_ids(ids):
     ids = [int(i) for i in ids]
     if not ids:
         return 0
+    for agent_id in ids:
+        require_agent_access(agent_id)
     conn = db_conn()
     c = conn.cursor()
     c.executemany("DELETE FROM agents WHERE id = ?", [(i,) for i in ids])
@@ -738,6 +944,8 @@ def validate_agent_rows(df: pd.DataFrame, default_user_id: int, users_df: pd.Dat
         status = "可导入"
         if not name or not key or not model:
             status = "跳过：名称/密钥/模型有空值"
+        elif quota < 0:
+            status = "跳过：独立限额不能为负数"
         elif not platform:
             status = "跳过：缺少平台"
         elif platform not in PLATFORM_ADAPTER:
@@ -792,37 +1000,75 @@ def import_agent_rows(preview_df: pd.DataFrame) -> int:
 
 
 def sum_user_used(user_id):
+    require_user_access(user_id)
     df = pd.read_sql(
-        "SELECT SUM(prompt_tokens + completion_tokens) AS used FROM token_records WHERE user_id = ?",
+        """SELECT SUM(COALESCE(equivalent_prompt_tokens, prompt_tokens, 0)
+                    + COALESCE(equivalent_completion_tokens, completion_tokens, 0)) AS used
+           FROM token_records WHERE user_id = ?""",
         db_conn(), params=(int(user_id),))
     return int(df.iloc[0]["used"] or 0)
 
 
 def sum_agent_used(agent_id):
+    require_agent_access(agent_id)
     df = pd.read_sql(
-        "SELECT SUM(prompt_tokens + completion_tokens) AS used FROM token_records WHERE agent_id = ?",
+        """SELECT SUM(COALESCE(equivalent_prompt_tokens, prompt_tokens, 0)
+                    + COALESCE(equivalent_completion_tokens, completion_tokens, 0)) AS used
+           FROM token_records WHERE agent_id = ?""",
         db_conn(), params=(int(agent_id),))
     return int(df.iloc[0]["used"] or 0)
 
 
-def insert_record(agent_id, user_id, prompt_tokens, completion_tokens, cost, status, prompt, response):
+def get_token_multiplier(platform, model):
+    platform = normalize_platform(platform)
+    df = get_price_table()
+    row = df[(df["platform"] == platform) & (df["model"] == model)]
+    value = row.iloc[0]["token_multiplier"] if not row.empty else 1.0
+    return float(value) if pd.notna(value) else 1.0
+
+
+def equivalent_token_count(tokens, multiplier):
+    multiplier = float(multiplier)
+    if not math.isfinite(multiplier) or multiplier <= 0:
+        raise ValueError("Token 折算倍率必须是大于 0 的有限数字")
+    equivalent = max(0, int(tokens or 0)) * multiplier
+    if not math.isfinite(equivalent):
+        raise ValueError("Token 折算结果超出可用范围")
+    return int(math.ceil(equivalent))
+
+
+def insert_record(agent_id, user_id, prompt_tokens, completion_tokens, cost, status, prompt, response,
+                  equivalent_prompt_tokens=None, equivalent_completion_tokens=None):
+    require_user_access(user_id)
+    require_agent_access(agent_id)
     conn = db_conn()
     c = conn.cursor()
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    if equivalent_prompt_tokens is None:
+        equivalent_prompt_tokens = prompt_tokens
+    if equivalent_completion_tokens is None:
+        equivalent_completion_tokens = completion_tokens
     c.execute('''INSERT INTO token_records
-        (agent_id, user_id, prompt_tokens, completion_tokens, call_time, cost, status, prompt, response)
-        VALUES (?,?,?,?,?,?,?,?,?)''',
-              (agent_id, user_id, prompt_tokens, completion_tokens, now, cost, status, prompt, response))
+        (agent_id, user_id, prompt_tokens, completion_tokens, call_time, cost, status, prompt, response,
+         equivalent_prompt_tokens, equivalent_completion_tokens)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?)''',
+              (agent_id, user_id, prompt_tokens, completion_tokens, now, cost, status, prompt, response,
+               equivalent_prompt_tokens, equivalent_completion_tokens))
     conn.commit()
     conn.close()
 
 
 def get_user_agent_summary(user_id, start_date=None, end_date=None):
+    require_user_access(user_id)
     sql = '''
     SELECT a.agent_name, a.platform, a.model,
            SUM(r.prompt_tokens) AS prompt_sum,
            SUM(r.completion_tokens) AS completion_sum,
            SUM(r.prompt_tokens + r.completion_tokens) AS total_token,
+           SUM(COALESCE(r.equivalent_prompt_tokens, r.prompt_tokens, 0)) AS equivalent_prompt_sum,
+           SUM(COALESCE(r.equivalent_completion_tokens, r.completion_tokens, 0)) AS equivalent_completion_sum,
+           SUM(COALESCE(r.equivalent_prompt_tokens, r.prompt_tokens, 0)
+             + COALESCE(r.equivalent_completion_tokens, r.completion_tokens, 0)) AS equivalent_total_token,
            SUM(r.cost) AS total_cost
     FROM token_records r
     LEFT JOIN agents a ON r.agent_id = a.id
@@ -837,7 +1083,12 @@ def get_user_agent_summary(user_id, start_date=None, end_date=None):
 
 
 def get_records_by_user(user_id, start_date=None, end_date=None):
-    sql = "SELECT * FROM token_records WHERE user_id = ?"
+    require_user_access(user_id)
+    sql = """SELECT *,
+                    COALESCE(equivalent_prompt_tokens, prompt_tokens, 0)
+                    + COALESCE(equivalent_completion_tokens, completion_tokens, 0)
+                    AS equivalent_total_tokens
+             FROM token_records WHERE user_id = ?"""
     params = [user_id]
     if start_date and end_date:
         sql += " AND DATE(call_time) BETWEEN ? AND ?"
@@ -849,32 +1100,58 @@ def get_price_table():
     return pd.read_sql("SELECT * FROM price_table", db_conn())
 
 
-def update_price(platform, model, pin, pout):
+def update_price(platform, model, pin, pout, token_multiplier=None):
+    require_enterprise_admin()
+    platform = normalize_platform(platform)
+    pin = float(pin)
+    pout = float(pout)
+    if pin < 0 or pout < 0:
+        raise ValueError("模型单价不能为负数")
+    if token_multiplier is None:
+        token_multiplier = get_token_multiplier(platform, model)
+    else:
+        token_multiplier = float(token_multiplier)
+    if not math.isfinite(token_multiplier) or token_multiplier <= 0:
+        raise ValueError("Token 折算倍率必须是大于 0 的有限数字")
     conn = db_conn()
     c = conn.cursor()
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    c.execute('''UPDATE price_table SET price_input=?, price_output=?, update_at=?
-                 WHERE platform=? AND model=?''', (pin, pout, now, platform, model))
+    c.execute('''UPDATE price_table
+                 SET price_input=?, price_output=?, token_multiplier=?, update_at=?
+                 WHERE platform=? AND model=?''',
+              (pin, pout, token_multiplier, now, platform, model))
     conn.commit()
     conn.close()
 
 
-def ensure_price_row(platform, model, pin=0.0, pout=0.0):
+def ensure_price_row(platform, model, pin=0.0, pout=0.0, token_multiplier=1.0):
+    require_enterprise_admin()
     """为还没登记单价的新模型补一条 0 元记录，避免调用时算不出费用。返回是否新建。"""
+    platform = normalize_platform(platform)
+    pin = float(pin)
+    pout = float(pout)
+    if pin < 0 or pout < 0:
+        raise ValueError("模型单价不能为负数")
+    token_multiplier = float(token_multiplier)
+    if not math.isfinite(token_multiplier) or token_multiplier <= 0:
+        raise ValueError("Token 折算倍率必须是大于 0 的有限数字")
     df = get_price_table()
     if not df[(df["platform"] == platform) & (df["model"] == model)].empty:
         return False
     conn = db_conn()
     c = conn.cursor()
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    c.execute('''INSERT INTO price_table (platform, model, price_input, price_output, update_at)
-                 VALUES (?,?,?,?,?)''', (platform, model, pin, pout, now))
+    c.execute('''INSERT INTO price_table
+                 (platform, model, price_input, price_output, token_multiplier, update_at)
+                 VALUES (?,?,?,?,?,?)''',
+              (platform, model, pin, pout, token_multiplier, now))
     conn.commit()
     conn.close()
     return True
 
 
 def calc_cost(platform, model, prompt_tokens, completion_tokens):
+    platform = normalize_platform(platform)
     df = get_price_table()
     row = df[(df["platform"] == platform) & (df["model"] == model)]
     if row.empty:
@@ -997,6 +1274,9 @@ def call_agent(agent_row, prompt: str):
                 "cost": cost, "raw": {"demo": True}}
 
     api_key = decrypt(agent_row["api_key"])
+    if api_key == "***解密失败***":
+        return {"ok": False, "msg": "API Key 解密失败，请确认加密密钥文件未丢失或更换",
+                "usage": None, "cost": 0}
     url = agent_row["endpoint"]
     if not url:
         return {"ok": False, "msg": "未配置接口地址", "usage": None, "cost": 0}
@@ -1015,8 +1295,11 @@ def call_agent(agent_row, prompt: str):
         if resp.status_code == 200:
             j = resp.json()
             usage = j.get("usage") or {}
-            pt = int(usage.get("prompt_tokens", 0))
-            ct = int(usage.get("completion_tokens", 0))
+            try:
+                pt = max(0, int(float(usage.get("prompt_tokens", 0) or 0)))
+                ct = max(0, int(float(usage.get("completion_tokens", 0) or 0)))
+            except (TypeError, ValueError):
+                pt, ct = 0, 0
             cost = calc_cost(platform, model, pt, ct)
             notes = []
             if cost is None:
@@ -1207,11 +1490,15 @@ def fetch_platform_models(platform, api_key):
 
 # ========== 账单拉取 & 解析 ==========
 def fetch_platform_bill(platform, api_key):
+    platform = normalize_platform(platform)
     info = PLATFORM_ADAPTER.get(platform, {})
     bill_url = info.get("bill_url")
     if not bill_url:
         return {"ok": False, "msg": f"{platform} 暂未接入账单接口"}
-    headers = {"Authorization": f"Bearer {api_key}"}
+    key = clean_api_key(api_key)
+    if not key:
+        return {"ok": False, "msg": "API Key 不能为空"}
+    headers = {"Authorization": f"Bearer {key}"}
     try:
         resp = requests.get(bill_url, headers=headers, timeout=30)
         if resp.ok:
@@ -1222,12 +1509,23 @@ def fetch_platform_bill(platform, api_key):
 
 
 def parse_bill_balance(platform, raw):
+    if not isinstance(raw, dict):
+        return {"balance": None, "currency": ""}
     if platform == "DeepSeek":
         info = raw.get("balance_infos") or []
         if info:
             item = info[0]
-            return {"balance": float(item.get("total_balance", 0)), "currency": item.get("currency", "")}
-        return {"balance": float(raw.get("balance", 0) or 0), "currency": raw.get("currency", "")}
+            value = item.get("total_balance", item.get("available_balance", 0))
+            try:
+                balance = float(value or 0)
+            except (TypeError, ValueError):
+                balance = None
+            return {"balance": balance, "currency": item.get("currency", "")}
+        try:
+            balance = float(raw.get("balance", 0) or 0)
+        except (TypeError, ValueError):
+            balance = None
+        return {"balance": balance, "currency": raw.get("currency", "")}
     return {"balance": None, "currency": ""}
 
 
@@ -1238,16 +1536,120 @@ def flash(msg, kind="success"):
     st.session_state["flash_msg"] = (kind, msg)
 
 
+def render_enterprise_login():
+    st.subheader("企业版手机号登录")
+    st.caption("企业版要求手机号验证码登录；新手机号会注册为普通成员。")
+    phone_raw = st.text_input("手机号", placeholder="11 位大陆手机号", key="enterprise_login_phone")
+    phone = normalize_phone(phone_raw)
+    if phone_raw and not phone:
+        st.warning("手机号格式不正确")
+    if st.button("发送验证码", disabled=not phone, key="enterprise_send_code"):
+        code, error = issue_sms_code(phone)
+        if error:
+            st.error(error)
+        else:
+            result = send_sms_code(phone, code)
+            st.session_state["enterprise_sms_notice"] = (bool(result["ok"]), result["msg"])
+            st.session_state["enterprise_sms_shown"] = code if result.get("shown") else ""
+    notice = st.session_state.get("enterprise_sms_notice")
+    if notice:
+        (st.success if notice[0] else st.error)(notice[1])
+    shown_code = st.session_state.get("enterprise_sms_shown")
+    if shown_code:
+        st.info(f"本地验证码：**{shown_code}**")
+    code_input = st.text_input("验证码", max_chars=6, key="enterprise_login_code")
+    if st.button("验证并登录 / 注册", key="enterprise_login_submit"):
+        if not phone or not code_input.strip():
+            st.error("请填写有效手机号和验证码")
+            return
+        valid, error = check_sms_code(phone, code_input.strip())
+        if not valid:
+            st.error(error)
+            return
+        existing = find_user_by_phone(phone)
+        if existing:
+            user_id, username = int(existing[0]), existing[1]
+            login_user_by_id(user_id)
+        else:
+            user_id, username = register_user_by_phone(phone)
+        st.session_state["login_user_id"] = user_id
+        st.session_state.pop("enterprise_sms_notice", None)
+        st.session_state.pop("enterprise_sms_shown", None)
+        flash(f"登录成功：{username}（{mask_phone(phone)}）")
+        st.rerun()
+
+
 # 平台名迁移（在 db_conn 已定义之后执行）
 MIGRATED_PLATFORM_ROWS = migrate_platform_names()
 
-st.set_page_config(page_title="Token 管家 V2-B2 多平台版", layout="wide")
-st.title("多用户-Agent Token 管理系统 · V2-B2（豆包接入 + 从平台一键添加 + 实时定价对账）")
+APP_ICON_FILE = os.path.join(BASE_DIR, "app_icon.svg")
+st.set_page_config(page_title="Token 管家 V2-B2 多平台版",
+                   page_icon=APP_ICON_FILE, layout="wide")
+st.markdown("""
+<style>
+:root {
+    --app-ink: #172b4d;
+    --app-blue: #2563eb;
+    --app-surface: rgba(255, 255, 255, 0.88);
+}
+.stApp {
+    background: linear-gradient(135deg, #eef4ff 0%, #f7f9fc 52%, #edf7ff 100%);
+    color: var(--app-ink);
+}
+[data-testid="stHeader"] {
+    background: rgba(247, 249, 252, 0.78);
+}
+[data-testid="stMain"] {
+    background: transparent;
+}
+[data-testid="stVerticalBlock"] > [data-testid="stElementContainer"] {
+    color: var(--app-ink);
+}
+[data-testid="stTabs"] button[aria-selected="true"] {
+    color: var(--app-blue);
+    border-bottom-color: var(--app-blue);
+}
+div.stButton > button,
+div.stDownloadButton > button {
+    border-radius: 0.65rem;
+    border-color: #c9d8f3;
+}
+div.stButton > button[kind="primary"] {
+    background: linear-gradient(110deg, #2563eb, #5b62df);
+    border-color: transparent;
+    color: white;
+}
+[data-testid="stDataFrame"], [data-testid="stMetric"] {
+    background: var(--app-surface);
+    border-radius: 0.85rem;
+}
+</style>
+""", unsafe_allow_html=True)
+hero_icon, hero_title = st.columns([1, 15])
+with hero_icon:
+    st.image(APP_ICON_FILE, width=64)
+with hero_title:
+    st.title("多用户-Agent Token 管理系统")
+    st.caption("V2-B2 · 豆包接入 · 实时定价与对账")
 
 _flash_item = st.session_state.pop("flash_msg", None)
 if _flash_item:
     _kind, _msg = _flash_item
     (st.warning if _kind == "warning" else st.success)(_msg)
+
+APP_MODE = get_app_mode()
+LOGIN_USER_ID = st.session_state.get("login_user_id")
+CURRENT_USER = get_user_by_id(LOGIN_USER_ID) if LOGIN_USER_ID else None
+if APP_MODE == "enterprise" and CURRENT_USER is None:
+    st.session_state.pop("login_user_id", None)
+    st.warning("企业版已启用，请先登录后再访问团队数据。")
+    render_enterprise_login()
+    st.stop()
+
+ENTERPRISE_MODE = APP_MODE == "enterprise"
+ENTERPRISE_ADMIN = is_enterprise_admin(LOGIN_USER_ID)
+CAN_ADMINISTER = not ENTERPRISE_MODE or ENTERPRISE_ADMIN
+SCOPED_USER_ID = int(LOGIN_USER_ID) if ENTERPRISE_MODE and not ENTERPRISE_ADMIN else None
 
 
 tabs = st.tabs([
@@ -1259,19 +1661,23 @@ tabs = st.tabs([
     "流水导出",
     "平台账单 & 对账差值对比",
     "注册 / 登录（手机验证码）",
+    "版本与权限设置",
 ])
 
 with tabs[0]:
     st.subheader("新增用户")
-    uname = st.text_input("用户名")
-    quota = st.number_input("分配总 Token 配额", min_value=0, value=200000)
-    remark = st.text_input("备注")
+    if ENTERPRISE_MODE and not ENTERPRISE_ADMIN:
+        st.info("企业版成员只能查看自己的账号；用户增删与配额管理由企业管理员负责。")
+    uname = st.text_input("用户名", disabled=not CAN_ADMINISTER)
+    quota = st.number_input("分配总标准 Token 配额", min_value=0, value=200000,
+                            disabled=not CAN_ADMINISTER)
+    remark = st.text_input("备注", disabled=not CAN_ADMINISTER)
     st.caption("下面三项可选：填了手机号，该用户就能用手机号验证码登录；微信号 / QQ 号作为账号标识登记。")
     uc1, uc2, uc3 = st.columns(3)
-    new_phone = uc1.text_input("手机号（可选）", key="nu_phone")
-    new_wx = uc2.text_input("微信号（可选）", key="nu_wx")
-    new_qq = uc3.text_input("QQ 号（可选）", key="nu_qq")
-    if st.button("添加用户"):
+    new_phone = uc1.text_input("手机号（可选）", key="nu_phone", disabled=not CAN_ADMINISTER)
+    new_wx = uc2.text_input("微信号（可选）", key="nu_wx", disabled=not CAN_ADMINISTER)
+    new_qq = uc3.text_input("QQ 号（可选）", key="nu_qq", disabled=not CAN_ADMINISTER)
+    if st.button("添加用户", disabled=not CAN_ADMINISTER):
         if not uname.strip():
             st.error("用户名不能为空")
         else:
@@ -1285,10 +1691,52 @@ with tabs[0]:
                     st.rerun()
                 except Exception as e:
                     st.error(f"失败：{e}")
-    st.dataframe(get_users(), width="stretch")
+    users_view = get_users(SCOPED_USER_ID)
+    st.dataframe(users_view, width="stretch")
+    if CAN_ADMINISTER and not users_view.empty:
+        st.subheader("调整用户配额")
+        quota_user_idx = st.selectbox("选择用户", users_view.index,
+                                      format_func=lambda x: users_view.loc[x, "username"],
+                                      key="quota_user_select")
+        quota_user = users_view.loc[quota_user_idx]
+        revised_quota = st.number_input("新总标准 Token 配额（0=不限制）",
+                                        min_value=0,
+                                        value=int(quota_user["total_quota"] or 0),
+                                        key=f"quota_value_{quota_user['id']}")
+        if st.button("保存用户配额", key="save_user_quota"):
+            try:
+                update_user_quota(int(quota_user["id"]), revised_quota)
+                flash(f"已更新 {quota_user['username']} 的标准 Token 配额")
+                st.rerun()
+            except (PermissionError, ValueError) as e:
+                st.error(str(e))
+    if ENTERPRISE_MODE and ENTERPRISE_ADMIN:
+        st.divider()
+        st.subheader("企业角色管理")
+        role_users = users_view[
+            users_view["phone"].apply(lambda value: bool(normalize_phone(value)))
+        ]
+        if role_users.empty:
+            st.info("没有绑定有效手机号的账号，暂时无法分配管理员角色。")
+        else:
+            role_user_idx = st.selectbox("选择账号", role_users.index,
+                                         format_func=lambda x: role_users.loc[x, "username"],
+                                         key="role_user_select")
+            role_user = role_users.loc[role_user_idx]
+            role_label = "企业管理员" if role_user["role"] == "admin" else "成员"
+            role_options = ["成员", "企业管理员"]
+            role_value = st.selectbox("角色", role_options, index=role_options.index(role_label),
+                                      key="role_value_select")
+            if st.button("保存角色", key="save_user_role"):
+                try:
+                    set_user_role(int(role_user["id"]), "admin" if role_value == "企业管理员" else "member")
+                    flash(f"已将 {role_user['username']} 设置为{role_value}")
+                    st.rerun()
+                except (PermissionError, ValueError) as e:
+                    st.error(str(e))
 
 with tabs[1]:
-    users_df = get_users()
+    users_df = get_users(SCOPED_USER_ID)
     if users_df.empty:
         st.info("请先在【用户管理】中新增用户，再回来绑定 Agent")
     else:
@@ -1306,7 +1754,7 @@ with tabs[1]:
         platform = st.selectbox("平台", list(PLATFORM_ADAPTER.keys()))
         api_key = st.text_input("API Key", type="password")
         model = st.text_input("模型名称")
-        agent_quota = st.number_input("Agent 独立限额（0=不限制）", min_value=0, value=0)
+        agent_quota = st.number_input("Agent 独立标准 Token 限额（0=不限制）", min_value=0, value=0)
         default_url = PLATFORM_ADAPTER[platform]["chat_url"] or ""
         endpoint = st.text_input("对话接口地址", value=default_url)
         if st.button("绑定 Agent"):
@@ -1413,7 +1861,8 @@ with tabs[1]:
             p_quota = pcol2.number_input("每个 Agent 独立限额（0=不限制）", min_value=0,
                                          value=0, key="pull_quota")
             auto_price = st.checkbox("为未配置单价的模型补 0 元单价（之后去【模型单价表】改真实价格）",
-                                     value=True, key="pull_auto_price")
+                                     value=True, key="pull_auto_price",
+                                     disabled=not CAN_ADMINISTER)
             if st.button("③ 添加为 Agent", key="pull_add_btn"):
                 if not picked:
                     st.error("至少勾选一个模型")
@@ -1421,7 +1870,7 @@ with tabs[1]:
                     plat = pulled_plat
                     key_plain = st.session_state.get("pull_res_key", "")
                     ep = PLATFORM_ADAPTER[plat]["chat_url"]
-                    existing = get_agents()
+                    existing = get_agents(user_id=SCOPED_USER_ID)
                     existed_names = set()
                     if not existing.empty:
                         existed_names = set(zip(existing["agent_name"].astype(str),
@@ -1488,7 +1937,7 @@ with tabs[1]:
 
         st.divider()
         st.subheader("方式四：选择已绑定的 Agent（查看详情 / 启用停用 / 删除）")
-        all_ag = get_agents()
+        all_ag = get_agents(user_id=SCOPED_USER_ID)
         if all_ag.empty:
             st.info("当前还没有任何 Agent")
         else:
@@ -1505,8 +1954,8 @@ with tabs[1]:
             st.write(f"**平台 / 模型**：{ag_row['platform']} / `{ag_row['model']}`")
             st.write(f"**接口地址**：{ag_row['endpoint']}")
             st.write(f"**API Key**：`{mask_key(decrypt(ag_row['api_key']))}`")
-            st.write(f"**独立限额**：{int(ag_row['agent_quota'] or 0)}（0=不限制）　"
-                     f"**累计已用 Token**：{sum_agent_used(int(ag_row['id']))}")
+            st.write(f"**独立标准 Token 限额**：{int(ag_row['agent_quota'] or 0)}（0=不限制）　"
+                     f"**累计已用标准 Token**：{sum_agent_used(int(ag_row['id']))}")
             st.write(f"**状态**：{'启用中' if int(ag_row['enabled'] or 0) == 1 else '已停用'}")
 
             b1, b2 = st.columns(2)
@@ -1522,14 +1971,14 @@ with tabs[1]:
                     flash(f"已删除 Agent #{ag_row['id']}（历史流水保留，不影响台账）", "warning")
                     st.rerun()
 
-        st.dataframe(get_agents(), width="stretch")
+        st.dataframe(get_agents(user_id=SCOPED_USER_ID), width="stretch")
 
         st.divider()
         st.subheader("方式五：一键清理（去重复 / 去掉不能对话的 Agent）")
         st.caption("从平台批量拉取时容易把同名模型重复加、把图像/视频/嵌入模型也加进来。"
                    "这两类 Agent 不影响流水台账，但会让列表很乱、调用时必报错，可以在这里一键清掉。")
-        dup_ids = find_duplicate_agent_ids()
-        non_chat_ids = find_non_chat_agent_ids()
+        dup_ids = find_duplicate_agent_ids(SCOPED_USER_ID)
+        non_chat_ids = find_non_chat_agent_ids(SCOPED_USER_ID)
         cc1, cc2 = st.columns(2)
         with cc1:
             st.write(f"重复的 Agent：**{len(dup_ids)}** 个（同平台同名同模型，每组保留编号最小的那条）")
@@ -1546,51 +1995,72 @@ with tabs[1]:
                 st.rerun()
 
 with tabs[2]:
-    st.subheader("模型单价配置（实时定价依据，元 / 1k token）")
+    st.subheader("模型单价与 Token 等价折算")
+    st.caption("额度统一按“标准 Token”统计：平台实际 Token × 模型折算倍率，向上取整。"
+               "倍率默认 1.0；费用仍按平台返回的实际 Token 和单价计算，修改倍率不会重算历史流水。")
     price_df = get_price_table()
-    st.dataframe(price_df, width="stretch")
-    st.markdown("修改单价：")
-    p_platform = st.selectbox("平台", price_df["platform"].unique())
+    price_view = price_df.rename(columns={"token_multiplier": "标准Token折算倍率"})
+    st.dataframe(price_view, width="stretch")
+    st.markdown("修改模型单价与折算倍率：")
+    p_platform = st.selectbox("平台", price_df["platform"].unique(), disabled=not CAN_ADMINISTER)
     p_models = price_df[price_df["platform"] == p_platform]["model"].tolist()
-    p_model = st.selectbox("模型", p_models)
+    p_model = st.selectbox("模型", p_models, disabled=not CAN_ADMINISTER)
     row = price_df[(price_df["platform"] == p_platform) & (price_df["model"] == p_model)].iloc[0]
-    new_in = st.number_input("输入单价（元 / 1k token）", value=float(row["price_input"]), step=0.01, format="%.4f")
-    new_out = st.number_input("输出单价（元 / 1k token）", value=float(row["price_output"]), step=0.01, format="%.4f")
-    if st.button("更新单价"):
-        update_price(p_platform, p_model, new_in, new_out)
-        st.success("单价更新完成，后续调用自动按新价格计费")
+    new_in = st.number_input("输入单价（元 / 1k token）", min_value=0.0,
+                             value=float(row["price_input"]), step=0.01, format="%.4f",
+                             disabled=not CAN_ADMINISTER)
+    new_out = st.number_input("输出单价（元 / 1k token）", min_value=0.0,
+                              value=float(row["price_output"]), step=0.01, format="%.4f",
+                              disabled=not CAN_ADMINISTER)
+    new_multiplier = st.number_input("标准 Token 折算倍率", min_value=0.0001,
+                                     value=get_token_multiplier(p_platform, p_model),
+                                     step=0.1, format="%.4f",
+                                     help="实际 Token × 倍率 = 标准 Token；倍率必须大于 0。",
+                                     disabled=not CAN_ADMINISTER)
+    if st.button("更新单价", disabled=not CAN_ADMINISTER):
+        update_price(p_platform, p_model, new_in, new_out, new_multiplier)
+        st.success("单价与折算倍率已更新；倍率仅应用于后续调用")
 
     st.divider()
     st.markdown("新增模型单价（豆包这类新模型拉取后先在这里定价）：")
     st.caption("模型 ID 必须和 Agent 里的模型名一字不差，否则计费找不到单价会按 0 元记账。")
-    n_platform = st.selectbox("价格-平台", list(PLATFORM_ADAPTER.keys()), key="price_new_platform")
-    n_model = st.text_input("价格-模型 ID", key="price_new_model")
-    ncol1, ncol2 = st.columns(2)
+    n_platform = st.selectbox("价格-平台", list(PLATFORM_ADAPTER.keys()),
+                              key="price_new_platform", disabled=not CAN_ADMINISTER)
+    n_model = st.text_input("价格-模型 ID", key="price_new_model", disabled=not CAN_ADMINISTER)
+    ncol1, ncol2, ncol3 = st.columns(3)
     n_in = ncol1.number_input("输入单价（元 / 1k token）", min_value=0.0, value=0.0,
-                              step=0.01, format="%.4f", key="price_new_in")
+                              step=0.01, format="%.4f", key="price_new_in",
+                              disabled=not CAN_ADMINISTER)
     n_out = ncol2.number_input("输出单价（元 / 1k token）", min_value=0.0, value=0.0,
-                               step=0.01, format="%.4f", key="price_new_out")
-    if st.button("新增 / 覆盖这条单价", key="price_new_btn"):
+                               step=0.01, format="%.4f", key="price_new_out",
+                               disabled=not CAN_ADMINISTER)
+    n_multiplier = ncol3.number_input("标准 Token 折算倍率", min_value=0.0001, value=1.0,
+                                      step=0.1, format="%.4f", key="price_new_multiplier",
+                                      disabled=not CAN_ADMINISTER)
+    if st.button("新增 / 覆盖这条单价", key="price_new_btn", disabled=not CAN_ADMINISTER):
         if not n_model.strip():
             st.error("模型 ID 不能为空")
         else:
-            if ensure_price_row(n_platform, n_model.strip(), n_in, n_out):
+            if ensure_price_row(n_platform, n_model.strip(), n_in, n_out, n_multiplier):
                 flash(f"已新增 {n_platform} / {n_model.strip()} 单价")
             else:
-                update_price(n_platform, n_model.strip(), n_in, n_out)
-                flash(f"已覆盖 {n_platform} / {n_model.strip()} 单价")
+                update_price(n_platform, n_model.strip(), n_in, n_out, n_multiplier)
+                flash(f"已覆盖 {n_platform} / {n_model.strip()} 单价与折算倍率")
             st.rerun()
 
     st.divider()
     st.markdown("批量导入 / 更新单价（一次改多个模型，适合从平台拉了一堆模型之后）")
-    st.caption("每行一条：`模型ID,输入单价,输出单价`，单位统一是【元 / 1 千 token】。"
+    st.caption("每行一条：`模型ID,输入单价,输出单价[,标准Token折算倍率]`；单价单位为【元 / 1 千 token】，"
+               "倍率可省略（保留已有值，新模型默认为 1.0）。"
                "火山方舟官网价目表写的是“元 / 百万 token”，填进来要除以 1000"
                "（例如 Seed-2.1-pro 输入 6.00 元/M → 填 0.006）。")
     bulk_text = st.text_area("粘贴单价清单", height=150, key="bulk_price_text",
-                             placeholder="doubao-seed-2-1-pro-260915,0.006,0.030\n"
-                                         "kimi-k3-1-pro-261024,0.013,0.068")
-    bulk_plat = st.selectbox("这些模型属于哪个平台", list(PLATFORM_ADAPTER.keys()), key="bulk_price_plat")
-    if st.button("批量写入单价", key="bulk_price_btn"):
+                             placeholder="doubao-seed-2-1-pro-260915,0.006,0.030,1.0\n"
+                                         "kimi-k3-1-pro-261024,0.013,0.068",
+                             disabled=not CAN_ADMINISTER)
+    bulk_plat = st.selectbox("这些模型属于哪个平台", list(PLATFORM_ADAPTER.keys()),
+                             key="bulk_price_plat", disabled=not CAN_ADMINISTER)
+    if st.button("批量写入单价", key="bulk_price_btn", disabled=not CAN_ADMINISTER):
         rows, errs = [], []
         for i, line in enumerate(bulk_text.splitlines(), 1):
             s = line.strip()
@@ -1605,16 +2075,29 @@ with tabs[2]:
             except ValueError:
                 errs.append(f"第 {i} 行：单价不是数字")
                 continue
-            rows.append((bulk_plat, parts[0], pi_val, po_val))
+            if pi_val < 0 or po_val < 0:
+                errs.append(f"第 {i} 行：单价不能为负数")
+                continue
+            multiplier = None
+            if len(parts) >= 4 and parts[3]:
+                try:
+                    multiplier = float(parts[3])
+                except ValueError:
+                    errs.append(f"第 {i} 行：Token 折算倍率不是数字")
+                    continue
+                if not math.isfinite(multiplier) or multiplier <= 0:
+                    errs.append(f"第 {i} 行：Token 折算倍率必须是大于 0 的有限数字")
+                    continue
+            rows.append((bulk_plat, parts[0], pi_val, po_val, multiplier))
         for e in errs:
             st.warning(e)
         if rows:
             new_cnt = upd_cnt = 0
-            for pl, md, pi_val, po_val in rows:
-                if ensure_price_row(pl, md, pi_val, po_val):
+            for pl, md, pi_val, po_val, multiplier in rows:
+                if ensure_price_row(pl, md, pi_val, po_val, multiplier or 1.0):
                     new_cnt += 1
                 else:
-                    update_price(pl, md, pi_val, po_val)
+                    update_price(pl, md, pi_val, po_val, multiplier)
                     upd_cnt += 1
             flash(f"已写入 {len(rows)} 条单价：新增 {new_cnt}，覆盖 {upd_cnt}")
             st.rerun()
@@ -1624,7 +2107,7 @@ with tabs[2]:
 with tabs[3]:
     st.subheader("调用测试（自动校验配额 + 实时算费用）")
     st.caption("「提示词」就是你发给模型的那句话或指令，例如：帮我写一封请假条；用三句话解释基坑支护；这段话帮我改正式一点。")
-    agents_all = get_agents()
+    agents_all = get_agents(user_id=SCOPED_USER_ID)
     if agents_all.empty:
         st.info("请先在【Agent 管理】中绑定 Agent")
     else:
@@ -1651,9 +2134,14 @@ with tabs[3]:
                     pt = usage["prompt_tokens"]
                     ct = usage["completion_tokens"]
                     cost = res["cost"]
+                    multiplier = get_token_multiplier(agent["platform"], agent["model"])
+                    equivalent_pt = equivalent_token_count(pt, multiplier)
+                    equivalent_ct = equivalent_token_count(ct, multiplier)
                     insert_record(int(agent["id"]), int(agent["user_id"]), pt, ct,
-                                  cost, "success", prompt, res["msg"])
-                    st.info(f"输入：{pt}，输出：{ct}，预估费用：{cost:.4f} 元")
+                                  cost, "success", prompt, res["msg"],
+                                  equivalent_pt, equivalent_ct)
+                    st.info(f"实际 Token：输入 {pt}、输出 {ct}；标准 Token：输入 {equivalent_pt}、"
+                            f"输出 {equivalent_ct}（倍率 {multiplier:g}）；预估费用：{cost:.4f} 元")
                 else:
                     st.error(res["msg"])
                     raw = res.get("raw")
@@ -1665,7 +2153,7 @@ with tabs[3]:
 
 with tabs[4]:
     st.subheader("查询某人全部 Agent 词元消耗 & 费用汇总")
-    users_df = get_users()
+    users_df = get_users(SCOPED_USER_ID)
     if users_df.empty:
         st.info("请先在【用户管理】中新增用户")
     else:
@@ -1684,20 +2172,29 @@ with tabs[4]:
         used = sum_user_used(int(user["id"]))
         summary_df = get_user_agent_summary(int(user["id"]), s_date, e_date)
         sum_cost = summary_df["total_cost"].sum() if not summary_df.empty else 0
-        remaining = int(user["total_quota"] - used)
+        user_quota = int(user["total_quota"] or 0)
+        remaining = "不限制" if user_quota == 0 else max(0, user_quota - used)
 
         c1, c2, c3, c4 = st.columns(4)
-        c1.metric("用户总配额", int(user["total_quota"]))
-        c2.metric("累计已消耗 Token", used)
+        c1.metric("用户标准 Token 配额", "不限制" if user_quota == 0 else user_quota)
+        c2.metric("累计已消耗标准 Token", used)
         c3.metric("剩余配额", remaining)
         c4.metric("台账预估总费用", f"{sum_cost:.4f} 元")
 
-        st.subheader("各 Agent 消耗明细（含费用）")
-        st.dataframe(summary_df, width="stretch")
+        st.subheader("各 Agent 消耗明细（实际 Token、标准 Token 与费用）")
+        st.dataframe(summary_df.rename(columns={
+            "prompt_sum": "实际输入Token",
+            "completion_sum": "实际输出Token",
+            "total_token": "实际合计Token",
+            "equivalent_prompt_sum": "标准输入Token",
+            "equivalent_completion_sum": "标准输出Token",
+            "equivalent_total_token": "标准合计Token",
+            "total_cost": "预估费用",
+        }), width="stretch")
 
 with tabs[5]:
     st.subheader("流水报表导出（带费用）")
-    users_df = get_users()
+    users_df = get_users(SCOPED_USER_ID)
     if users_df.empty:
         st.info("请先在【用户管理】中新增用户")
     else:
@@ -1705,6 +2202,7 @@ with tabs[5]:
                                       format_func=lambda x: users_df.loc[x, "username"])
         user_exp = users_df.loc[sel_export_idx]
         rec_df = get_records_by_user(int(user_exp["id"]))
+        st.caption("流水保留平台返回的实际 Token，并附带调用时倍率折算的标准 Token；旧流水按倍率 1.0 兼容。")
         st.dataframe(rec_df, width="stretch")
         st.caption("推荐下载 Excel（.xlsx），双击直接打开不乱码；CSV 已带 UTF-8 BOM，Excel 也能正确识别中文。")
         dcol1, dcol2 = st.columns(2)
@@ -1718,7 +2216,7 @@ with tabs[5]:
 
 with tabs[6]:
     st.subheader("平台账单拉取 & 对账差值对比")
-    agents_all = get_agents()
+    agents_all = get_agents(user_id=SCOPED_USER_ID)
     if agents_all.empty:
         st.info("请先在【Agent 管理】中绑定 Agent")
     else:
@@ -1853,10 +2351,13 @@ with tabs[7]:
     st.subheader("短信服务配置（管理员用）")
     st.caption("默认「本地模拟」——不花钱、立刻能用。要真发到手机：选服务商、填参数、保存，再用测试发送验证一次。")
     with st.expander("打开配置 / 修改", expanded=False):
-        cfg = get_sms_config()
+        cfg = (get_sms_config() if CAN_ADMINISTER else
+               {"provider": SMS_PROVIDERS[0], "access_key": "", "access_secret": "",
+                "sign_name": "", "template_code": "", "sdk_app_id": "", "region": ""})
         provs = SMS_PROVIDERS
         idx = provs.index(cfg["provider"]) if cfg["provider"] in provs else 0
-        sms_prov = st.selectbox("服务商", provs, index=idx, key="sms_prov")
+        sms_prov = st.selectbox("服务商", provs, index=idx, key="sms_prov",
+                                disabled=not CAN_ADMINISTER)
         if sms_prov == "阿里云短信":
             st.markdown("""
 阿里云短信控制台 → 右上角头像 → AccessKey 管理 → 创建 AccessKey（拿到 Id 和 Secret）；
@@ -1879,14 +2380,23 @@ with tabs[7]:
             ak_label, as_label, sign_label = "AccessKeyId", "AccessKeySecret", "短信签名（SignName）"
             tpl_label = "模板 CODE"
             appid_label, reg_label = "SmsSdkAppId", "地域"
-        s_ak = st.text_input(ak_label, value=cfg["access_key"], key="sms_ak")
-        s_sec = st.text_input(as_label, value=cfg["access_secret"], type="password", key="sms_asec")
-        s_sign = st.text_input(sign_label, value=cfg["sign_name"], key="sms_sign")
-        s_tpl = st.text_input(tpl_label, value=cfg["template_code"], key="sms_tpl")
-        s_appid = st.text_input(appid_label, value=cfg["sdk_app_id"], key="sms_appid")
-        s_reg = st.text_input(reg_label, value=cfg["region"], key="sms_region")
-        if st.button("保存短信配置", key="btn_save_sms"):
-            if sms_prov != SMS_PROVIDERS[0] and not (s_ak and s_sec and s_sign and s_tpl):
+        s_ak = st.text_input(ak_label, value=cfg["access_key"], key="sms_ak",
+                             disabled=not CAN_ADMINISTER)
+        s_sec = st.text_input(as_label, value=cfg["access_secret"], type="password", key="sms_asec",
+                              disabled=not CAN_ADMINISTER)
+        s_sign = st.text_input(sign_label, value=cfg["sign_name"], key="sms_sign",
+                               disabled=not CAN_ADMINISTER)
+        s_tpl = st.text_input(tpl_label, value=cfg["template_code"], key="sms_tpl",
+                              disabled=not CAN_ADMINISTER)
+        s_appid = st.text_input(appid_label, value=cfg["sdk_app_id"], key="sms_appid",
+                                disabled=not CAN_ADMINISTER)
+        s_reg = st.text_input(reg_label, value=cfg["region"], key="sms_region",
+                              disabled=not CAN_ADMINISTER)
+        if st.button("保存短信配置", key="btn_save_sms", disabled=not CAN_ADMINISTER):
+            missing = not (s_ak and s_sec and s_sign and s_tpl)
+            if sms_prov == "腾讯云短信":
+                missing = missing or not s_appid
+            if sms_prov != SMS_PROVIDERS[0] and missing:
                 st.error("服务商、AccessKey/Secret、签名、模板 这四项必须填完才能真发短信")
             else:
                 save_sms_config({"provider": sms_prov, "access_key": s_ak.strip(),
@@ -1896,8 +2406,10 @@ with tabs[7]:
                 flash("短信配置已保存（Secret 加密存储，页面不再明文回显）")
                 st.rerun()
         st.divider()
-        test_phone = st.text_input("测试手机号", key="sms_test_phone", placeholder="填自己的手机号收一条试试")
-        if st.button("测试发送一条验证码", key="btn_test_sms"):
+        test_phone = st.text_input("测试手机号", key="sms_test_phone",
+                                   placeholder="填自己的手机号收一条试试",
+                                   disabled=not CAN_ADMINISTER)
+        if st.button("测试发送一条验证码", key="btn_test_sms", disabled=not CAN_ADMINISTER):
             tp = normalize_phone(test_phone)
             if not tp:
                 st.error("测试手机号格式不对")
@@ -1944,7 +2456,7 @@ QQ 登录同理：`connect.qq.com` 的「网站应用」也要求企业主体 + 
         st.caption("请先用上面的手机号验证码登录，登录后可在这里登记微信 / QQ 号。")
 
     st.subheader("通过手机号注册的用户")
-    uf = get_users()
+    uf = get_users(SCOPED_USER_ID)
     if "phone" not in uf.columns:
         st.caption("当前库还没有手机号字段（重启后会自动补齐）")
     else:
@@ -1956,3 +2468,45 @@ QQ 登录同理：`connect.qq.com` 的「网站应用」也要求企业主体 + 
             show_cols = [c for c in ["id", "username", "手机号", "total_quota", "created_at", "login_at"]
                          if c in has_phone.columns]
             st.dataframe(has_phone[show_cols], width="stretch")
+
+with tabs[8]:
+    st.subheader("版本与权限设置")
+    st.write(f"当前版本：**{'企业版' if ENTERPRISE_MODE else '个人版'}**")
+    st.caption("个人版保留现有多用户操作方式；企业版要求手机号登录，管理员可管理全企业，成员仅能访问自己的账号、Agent 和用量。")
+    setup_complete = get_app_setting("enterprise_setup_complete", "0") == "1"
+    if not setup_complete:
+        st.info("首次启用企业版需要由部署者配置一次性初始化口令，再指定一个已绑定手机号的现有账号作为管理员。")
+        st.code("TOKEN_MANAGER_SETUP_KEY=你的高强度一次性口令")
+        st.caption("设置环境变量后重启应用。初始化成功后可移除该环境变量；口令不会写入数据库。")
+        setup_key = st.text_input("一次性初始化口令", type="password", key="enterprise_setup_key")
+        users_for_setup = get_users()
+        phone_users = users_for_setup[
+            users_for_setup["phone"].apply(lambda value: bool(normalize_phone(value)))
+        ] if not users_for_setup.empty else users_for_setup
+        if phone_users.empty:
+            st.warning("请先在【用户管理】为要设为管理员的账号登记有效手机号。")
+        else:
+            admin_idx = st.selectbox("指定企业管理员", phone_users.index,
+                                     format_func=lambda idx: phone_users.loc[idx, "username"],
+                                     key="enterprise_first_admin")
+            if st.button("验证口令并启用企业版", key="enterprise_bootstrap"):
+                try:
+                    bootstrap_enterprise(int(phone_users.loc[admin_idx, "id"]), setup_key)
+                    flash("企业版已启用。请使用管理员账号手机号验证码登录。")
+                    st.rerun()
+                except (PermissionError, ValueError) as e:
+                    st.error(str(e))
+    elif ENTERPRISE_ADMIN:
+        target_mode = "personal" if ENTERPRISE_MODE else "enterprise"
+        target_label = "切换到个人版" if ENTERPRISE_MODE else "切换到企业版"
+        st.info("企业版角色和数据权限会保留；个人版不执行成员隔离。")
+        if st.button(target_label, key="switch_app_mode"):
+            try:
+                switch_app_mode(target_mode, LOGIN_USER_ID)
+                flash(f"已切换到{'个人版' if target_mode == 'personal' else '企业版'}")
+                st.rerun()
+            except (PermissionError, ValueError) as e:
+                st.error(str(e))
+        st.caption("企业管理员可在【用户管理 → 企业角色管理】调整成员角色；系统至少保留一名管理员。")
+    else:
+        st.info("版本切换和角色调整仅限企业管理员。请联系管理员；当前成员数据按账号隔离。")
